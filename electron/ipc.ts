@@ -19,7 +19,10 @@ export function registerIpc(config: ConfigStore, runtime: Runtime, window: Brows
     await runtime.restart()
     return result
   })
-  ipcMain.handle(channels.projectInspect, (_event, path: string) => inspectRepository(path))
+  ipcMain.handle(channels.projectInspect, (event, path: string, preferredRemote?: string) => {
+    if (event.sender.id !== window.webContents.id) throw new Error('请求来源无效。')
+    return inspectRepository(path, preferredRemote)
+  })
   ipcMain.handle(channels.projectChoose, async () => {
     const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'], title: '选择 Git 仓库根目录' })
     return result.canceled ? null : result.filePaths[0]

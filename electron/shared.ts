@@ -67,7 +67,7 @@ export interface TaskDetail {
 export interface DesktopApi {
   getConfig(): Promise<PublicConfig>
   saveConfig(input: ConfigInput): Promise<PublicConfig>
-  inspectProject(path: string): Promise<Record<string, unknown>>
+  inspectProject(path: string, preferredRemote?: string): Promise<Record<string, unknown>>
   chooseProject(): Promise<string | null>
   listTasks(): Promise<{ status: string; items: TaskSummary[] }>
   getTask(taskId: string): Promise<TaskDetail | null>
