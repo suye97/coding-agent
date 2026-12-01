@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, realpath, rmdir } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { inspectChanges } from './change-review.js'
 
 const exec = promisify(execFile)
@@ -50,6 +52,7 @@ async function remoteRefs(worktree, remote, signal) {
   if (urls.length !== 1) throw new Error(`远端 ${remote} 必须只有一个推送地址。`)
   const [url] = urls
   return {
+    url,
     async read(ref) {
       const output = await run('ls-remote', '--refs', '--heads', '--', url, ref)
       return output.split(/\r?\n/u).find(line => line.endsWith(`\t${ref}`))?.split('\t')[0]
@@ -98,15 +101,23 @@ async function git(cwd, signal, ...args) {
 }
 
 // 建立项目名称索引，同时校验仓库与远端配置。
+function repositoryKey(path) {
+  const absolute = resolve(path)
+  let canonical = absolute
+  try { canonical = realpathSync.native(absolute) } catch { /* 保留绝对路径，实际仓库核对仍在执行阶段完成。 */ }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+}
+
 export function createProjects(configuration) {
   const byName = new Map()
   for (const project of configuration) {
     if (!isAbsolute(project.path) || !project.baseBranch || project.baseBranch.startsWith('-')) throw new Error('项目需要绝对仓库路径和有效的基线分支。')
     if (project.remote != null && !validRemote(project.remote)) throw new Error('项目远端名称无效。')
+    const configured = { ...project, repositoryKey: repositoryKey(project.path) }
     for (const name of [project.name, ...project.aliases]) {
       const key = name.trim().toLowerCase()
       if (!key || byName.has(key)) throw new Error('项目名或别名为空或重复。')
-      byName.set(key, project)
+      byName.set(key, configured)
     }
   }
   return {
@@ -131,6 +142,56 @@ function branchFor(task) {
 
 // 管理任务工作树、验证和经过核对的远端推送。
 export function createRepository(worktreeRoot) {
+  const integrationLocks = new Map()
+
+  async function withIntegrationLock(key, signal, callback) {
+    signal.throwIfAborted()
+    const previous = integrationLocks.get(key) ?? Promise.resolve()
+    let release
+    const own = new Promise(resolve => { release = resolve })
+    // 等待者即使取消也会按顺序释放自己的占位，不影响其后的任务。
+    integrationLocks.set(key, previous.then(() => own))
+    let abort
+    try {
+      await Promise.race([previous, new Promise((_, reject) => {
+        abort = () => reject(signal.reason)
+        signal.addEventListener('abort', abort, { once: true })
+      })])
+      signal.throwIfAborted()
+      return await callback()
+    } finally {
+      if (abort) signal.removeEventListener('abort', abort)
+      release()
+    }
+  }
+
+  async function remoteIdentity(worktree, url) {
+    const value = url.trim()
+    if (isAbsolute(value)) return `path:${repositoryKey(value)}`
+    const scp = value.match(/^([^@/\s]+@)?([^:/\s]+):(.+)$/u)
+    if (scp && !value.includes('://')) {
+      const path = scp[3].replace(/\\/gu, '/').replace(/\/+$/u, '').replace(/\.git$/iu, '')
+      return `ssh://${scp[1]?.toLowerCase() ?? ''}${scp[2].toLowerCase()}/${path}`
+    }
+    try {
+      const parsed = new URL(value)
+      if (parsed.protocol === 'file:') return `path:${repositoryKey(fileURLToPath(parsed))}`
+      parsed.hash = ''
+      parsed.search = ''
+      parsed.pathname = parsed.pathname.replace(/\/+$/u, '').replace(/\.git$/iu, '')
+      const protocol = parsed.protocol.toLowerCase()
+      const user = protocol === 'ssh:' && parsed.username ? `${parsed.username.toLowerCase()}@` : ''
+      return `${protocol}//${user}${parsed.host.toLowerCase()}${parsed.pathname}`
+    } catch {
+      // Git 也接受不带 ./ 前缀的相对本地路径。
+      return `path:${repositoryKey(resolve(worktree, value))}`
+    }
+  }
+
+  async function integrateWithLock(input) {
+    const refs = await remoteRefs(input.task.work.worktree, input.project.remote ?? 'origin', input.signal)
+    return withIntegrationLock(await remoteIdentity(input.task.work.worktree, refs.url), input.signal, () => integrate(input, refs))
+  }
   // 在任何 worktree 副作用前生成可持久化的执行意图，固定分支和基线。
   async function intent({ task, project, signal }) {
     const source = await realpath(project.path)
@@ -335,7 +396,7 @@ export function createRepository(worktreeRoot) {
     }
   }
 
-  async function integrate({ task, project, signal, result, savedCandidate, recordCandidate, verifyCandidate }) {
+  async function integrate({ task, project, signal, result, savedCandidate, recordCandidate, verifyCandidate }, refs) {
     const { worktree, branch, remote } = await prepare({ task, project, signal })
     const source = result?.commit
     const sourceRef = `refs/heads/${branch}`
@@ -345,7 +406,6 @@ export function createRepository(worktreeRoot) {
         !await matchesWorktree({ worktree, commit: source, branch, signal })) {
       throw new Error('master 合并必须使用已验证并推送的任务提交。')
     }
-    const refs = await remoteRefs(worktree, remote, signal)
     const checkSource = async () => {
       if (await refs.read(sourceRef) !== source) throw new Error(`远端任务分支 ${remote}/${branch} 已变化，无法交付。`)
     }
@@ -391,5 +451,5 @@ export function createRepository(worktreeRoot) {
     return merged(commit)
   }
 
-  return { intent, prepare, verify, push, integrate }
+  return { intent, prepare, verify, push, integrate: integrateWithLock }
 }

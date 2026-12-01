@@ -3,6 +3,8 @@ import { createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const prefix = 'FEISHU_AGENT_OBSERVATION '
+export const MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024
+export const MAX_EVIDENCE_ASSERTIONS = 64
 
 function textFromContent(content) {
   if (typeof content === 'string') return content
@@ -17,6 +19,7 @@ function textFromContent(content) {
 function assertions(id, text, lines) {
   const sha256 = createHash('sha256').update(text).digest('hex')
   return lines.filter(line => line.startsWith(prefix) && line.length <= 10_000)
+    .slice(0, MAX_EVIDENCE_ASSERTIONS)
     .map(line => ({ id, line: line.slice(prefix.length), sha256 }))
 }
 
@@ -42,12 +45,20 @@ export async function commandToolObservations({ id, kind, content, result }) {
 // never from an arbitrary file path chosen by the model.
 export async function observationsFromFile(id, path) {
   const hash = createHash('sha256')
+  let bytes = 0
   const input = createReadStream(path)
-  input.on('data', chunk => hash.update(chunk))
+  input.on('data', chunk => {
+    bytes += chunk.length
+    if (bytes > MAX_EVIDENCE_FILE_BYTES) {
+      input.destroy(new Error(`证据文件超过 ${MAX_EVIDENCE_FILE_BYTES} 字节上限。`))
+    } else {
+      hash.update(chunk)
+    }
+  })
   const lines = []
   const reader = createInterface({ input, crlfDelay: Infinity })
   for await (const line of reader) {
-    if (line.startsWith(prefix) && line.length <= 10_000) lines.push(line)
+    if (lines.length < MAX_EVIDENCE_ASSERTIONS && line.startsWith(prefix) && line.length <= 10_000) lines.push(line)
   }
   const sha256 = hash.digest('hex')
   return lines.map(line => ({ id, line: line.slice(prefix.length), sha256 }))

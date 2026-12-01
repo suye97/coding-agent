@@ -88,26 +88,26 @@ export function createAgent({ execute, getModel, loadAttachment, gitCommit, prep
     if (!model?.name || !model.baseUrl || !model.apiKey) throw new Error('请先在设置中完成模型 Base URL、模型名称和 API Key 配置。')
     const cwd = ['design', 'classify'].includes(stage) ? project.path : task.work.worktree
     const timeout = new AbortController()
-    const timed = stage === 'verify'
-    const signal = timed ? AbortSignal.any([parentSignal, timeout.signal]) : parentSignal
+    const signal = AbortSignal.any([parentSignal, timeout.signal])
+    const stageName = { design: '设计', classify: '验证分类', develop: '开发', verify: '操作验证' }[stage]
+    const retryHint = stage === 'verify' ? '已完成步骤可在重试时复用。' : '可重试当前任务。'
     let idleTimer
     const activity = () => {
-      if (!timed) return
       clearTimeout(idleTimer)
-      idleTimer = setTimeout(() => timeout.abort(new Error('操作验证长时间没有进展，已终止本次调用；已完成步骤可在重试时复用。')), verificationIdleTimeoutMs)
+      idleTimer = setTimeout(() => timeout.abort(new Error(`${stageName}长时间没有进展，已终止本次调用；${retryHint}`)), verificationIdleTimeoutMs)
     }
-    const totalTimer = timed ? setTimeout(() => timeout.abort(new Error('操作验证超过时间上限；已完成步骤可在重试时复用。')), verificationTimeoutMs) : undefined
-    const startupTimer = timed ? setTimeout(() => timeout.abort(new Error('验证调用启动超时，请检查模型服务和网络。')), verificationStartupTimeoutMs) : undefined
+    const totalTimer = setTimeout(() => timeout.abort(new Error(`${stageName}超过时间上限；${retryHint}`)), verificationTimeoutMs)
+    const startupTimer = setTimeout(() => timeout.abort(new Error(`${stageName}调用启动超时，请检查模型服务和网络。`)), verificationStartupTimeoutMs)
     activity()
-    recordRun(task.attempt?.id ?? task.id, 'claude-agent-sdk')
     try {
+      recordRun(task.attempt?.id ?? task.id, 'claude-agent-sdk')
       const prompt = await composeImagePrompt(`${progressInstructions}\n${instructions}`, task, loadAttachment)
       const result = await execute({
         prompt, cwd, stage, resumeSessionId: task.agentSessionId, model, signal,
         ...(electronDist && { electronDist }),
         onOutput: text => { if (!signal.aborted) { recordOutput(text); activity() } },
         onActivity: item => { if (!signal.aborted) { recordActivity(item); activity() } },
-        onAssertion: item => { recordAssertion?.(item); activity() },
+        onAssertion: item => { if (!signal.aborted) { recordAssertion?.(item); activity() } },
         onSession: sessionId => {
           if (!task.agentSessionId) { task.agentSessionId = sessionId; recordSession(sessionId) }
           clearTimeout(startupTimer)

@@ -301,8 +301,10 @@ function render(task, project) {
   }
 }
 
-export function createWorkflow({ store, projects, userId, runner, repository, onError, verificationTimeoutMs = 15 * 60_000 }) {
-  let controller
+export function createWorkflow({ store, projects, userId, runner, repository, onError, verificationTimeoutMs = 15 * 60_000, maxConcurrentTasks = 2, heartbeatIntervalMs = 15_000 }) {
+  if (!Number.isInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) throw new Error('任务并发数必须是正整数。')
+  const runningTasks = new Map()
+  let accepting = true
   const operators = operatorIds(userId)
   const allowedOperator = actor => isOperatorId(actor) && operators !== null &&
     (operators.length === 0 || operators.includes(actor))
@@ -403,7 +405,7 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
           task.attempt.finishedAt = Date.now()
         }
         update(task, refreshDesign ? 'design_queued' : 'confirm')
-        if (controller?.id === task.id) controller.abort()
+        runningTasks.get(task.id)?.controller.abort()
         return refreshDesign ? '已保存任务图片，将带图重新设计。' : '已保存任务图片。'
       }
       update(task, task.stage)
@@ -463,7 +465,7 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
       if (String(task.revision) !== revision) return '此卡片已更新，请使用当前版本。'
       return respond(task, action, typeof text === 'string' ? text.trim() : '')
     })
-    if (store.get(id)?.stage === 'cancelled' && controller?.id === id) controller.abort()
+    if (store.get(id)?.stage === 'cancelled') runningTasks.get(id)?.controller.abort()
     return reply
   }
 
@@ -514,23 +516,9 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
     })
   }
 
-  // 串行执行设计、开发、验证与推送，失败时保留可重试状态。
-  async function work() {
-    if (controller) return
-    const task = store.transaction(() => {
-      if (store.inStage(...inFlight).length) return
-      const [next] = store.inStage('design_queued', 'queued', 'verify_queued')
-      if (!next) return
-      const kind = { design_queued: 'designing', queued: 'developing', verify_queued: 'verifying' }[next.stage]
-      next.attempt = { id: randomUUID(), kind, startedAt: Date.now(), status: 'running' }
-      update(next, kind)
-      return next
-    })
-    if (!task) return
-    const running = new AbortController()
+  // 每个任务持有独立的控制器、输出缓冲和验证计时器。
+  async function execute(task, running) {
     const verificationTimeout = new AbortController()
-    controller = running
-    running.id = task.id
     const signal = AbortSignal.any([running.signal, verificationTimeout.signal])
     let verificationTimer
     const watchStage = stage => {
@@ -592,6 +580,7 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
       const activities = [...task.attempt.activities ?? []]
       const index = activities.findIndex(existing => existing.id === activity.id)
       const next = { ...activity, startedAt: index >= 0 ? activities[index].startedAt : Date.now() }
+      if (index >= 0 && ['kind', 'status', 'name', 'diagnostic'].every(key => activities[index][key] === next[key])) return
       if (index >= 0) activities[index] = next
       else activities.push(next)
       task.attempt.activities = activities.slice(-40)
@@ -624,12 +613,13 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
           const latest = store.get(task.id)
           if (signal.aborted || latest?.attempt?.id !== task.attempt.id || latest.stage !== task.stage) return
           task.attempt.heartbeatAt = Date.now()
-          store.progress(task)
+          // 心跳只更新可恢复的存活时间，不刷新内容未变化的卡片。
+          store.progress(task, false)
         })
       } catch (error) {
         onError(error)
       }
-    }, 15000)
+    }, heartbeatIntervalMs)
     async function verifyCommit(project, operationValidation, candidate) {
       const previousEvidence = (candidate ? task.mergeResult?.operationEvidence : task.result?.operationEvidence)
         ?? task.result?.operationEvidence
@@ -887,8 +877,52 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
     } finally {
       clearInterval(heartbeat)
       clearTimeout(verificationTimer)
-      controller = undefined
     }
+  }
+
+  function repositoryKey(task) {
+    return projects.get(task.project)?.repositoryKey ?? task.project
+  }
+
+  function claim() {
+    return store.transaction(() => {
+      if (!accepting || runningTasks.size >= maxConcurrentTasks) return
+      const occupied = new Set([...runningTasks.values()].map(item => item.repositoryKey))
+      const next = store.inStage('design_queued', 'queued', 'verify_queued')
+        .find(candidate => !runningTasks.has(candidate.id) && !occupied.has(repositoryKey(candidate)))
+      if (!next) return
+      const kind = { design_queued: 'designing', queued: 'developing', verify_queued: 'verifying' }[next.stage]
+      next.attempt = { id: randomUUID(), kind, startedAt: Date.now(), status: 'running' }
+      update(next, kind)
+      return next
+    })
+  }
+
+  function start(task) {
+    const record = { controller: new AbortController(), repositoryKey: repositoryKey(task), promise: undefined }
+    runningTasks.set(task.id, record)
+    const promise = execute(task, record.controller).catch(error => { onError(error) }).finally(() => {
+      if (runningTasks.get(task.id) === record) runningTasks.delete(task.id)
+    })
+    record.promise = promise
+    return promise
+  }
+
+  // 每次调度填满当前空闲槽位；已完成任务在下一秒调度时补位。
+  function work() {
+    const launched = []
+    while (accepting && runningTasks.size < maxConcurrentTasks) {
+      const task = claim()
+      if (!task) break
+      launched.push(start(task))
+    }
+    return Promise.all(launched)
+  }
+
+  async function stop() {
+    accepting = false
+    for (const { controller } of runningTasks.values()) controller.abort()
+    await Promise.allSettled([...runningTasks.values()].map(item => item.promise).filter(Boolean))
   }
 
   async function publish(channel) {
@@ -910,5 +944,5 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
     }
   }
 
-  return { onMessage, onAction, attachmentTarget, attachImage, recover, work, publish, stop: () => controller?.abort() }
+  return { onMessage, onAction, attachmentTarget, attachImage, recover, work, publish, stop }
 }

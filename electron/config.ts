@@ -8,6 +8,7 @@ interface StoredConfig {
   appId: string
   userId: string
   dataDirectory: string
+  maxConcurrentTasks: number
   appSecret?: string
   tapdCardSource?: { chatId: string; senderId: string; operatorId: string }
   model: { baseUrl: string; name: string; apiKey?: string }
@@ -15,7 +16,7 @@ interface StoredConfig {
 }
 
 const defaults = (directory: string): StoredConfig => ({
-  enabled: false, appId: '', userId: '', dataDirectory: join(directory, 'tasks'),
+  enabled: false, appId: '', userId: '', dataDirectory: join(directory, 'tasks'), maxConcurrentTasks: 2,
   model: { baseUrl: 'https://api.anthropic.com', name: 'claude-opus-5-5' }, projects: [],
 })
 
@@ -50,6 +51,7 @@ export function createConfigStore(file: string) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('应用配置无法读取，请检查配置文件。')
     }
     current = { ...defaults(dirname(file)), ...saved, model: { ...defaults(dirname(file)).model, ...saved.model }, projects: saved.projects ?? [] }
+    if (!Number.isInteger(current.maxConcurrentTasks) || current.maxConcurrentTasks < 1) throw new Error('任务并发数必须是正整数。')
     return current
   }
   async function save(next: StoredConfig) {
@@ -88,7 +90,7 @@ export function createConfigStore(file: string) {
       const appSecret = input.appSecret?.trim() ? encrypt(input.appSecret.trim()) : previous.appSecret
       const apiKey = input.model.apiKey?.trim() ? encrypt(input.model.apiKey.trim()) : previous.model.apiKey
       if (input.enabled && (!appSecret || !apiKey)) throw new Error('启用前请填写飞书 App Secret 和模型 API Key。')
-      await save({ enabled: input.enabled, appId: input.appId.trim(), userId: operators.join(','), dataDirectory, appSecret, tapdCardSource: input.tapdCardSource, model: { baseUrl, name: input.model.name.trim(), apiKey }, projects: input.projects })
+      await save({ enabled: input.enabled, appId: input.appId.trim(), userId: operators.join(','), dataDirectory, maxConcurrentTasks: previous.maxConcurrentTasks, appSecret, tapdCardSource: input.tapdCardSource, model: { baseUrl, name: input.model.name.trim(), apiKey }, projects: input.projects })
       return this.public()
     },
     async secrets() {

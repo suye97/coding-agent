@@ -20,7 +20,6 @@ export class Runtime {
   private workflow: Workflow | undefined
   private channel: Channel | undefined
   private timer: NodeJS.Timeout | undefined
-  private worker: Promise<void> | undefined
   private publisher: Promise<void> | undefined
   private generation = 0
   private lastGroupCard: { messageId: string; chatId: string; senderId: string; status: string } | undefined
@@ -47,7 +46,7 @@ export class Runtime {
       loadAttachment: attachments.load,
     })
     const report = () => { this.notify() }
-    this.workflow = createWorkflow({ store: this.store, projects, userId: config.userId, runner, repository, onError: report })
+    this.workflow = createWorkflow({ store: this.store, projects, userId: config.userId, runner, repository, onError: report, maxConcurrentTasks: config.maxConcurrentTasks })
     this.workflow.recover()
     if (config.enabled) {
       this.channel = await createFeishuChannel({
@@ -62,7 +61,7 @@ export class Runtime {
     this.timer = setInterval(() => {
       this.notify()
       if (!config.enabled || !this.workflow) return
-      this.worker ??= this.workflow.work().catch(report).finally(() => { this.worker = undefined })
+      void this.workflow.work().catch(report)
       if (this.channel) this.publisher ??= this.workflow!.publish(this.channel).catch(report).finally(() => { this.publisher = undefined })
     }, 1000)
   }
@@ -70,9 +69,9 @@ export class Runtime {
   async stop() {
     ++this.generation
     clearInterval(this.timer)
-    this.workflow?.stop()
+    const stopping = this.workflow?.stop()
     await this.channel?.stop().catch(() => {})
-    await Promise.allSettled([this.worker, this.publisher])
+    await Promise.allSettled([stopping, this.publisher])
     this.store?.close()
     this.store = undefined
     this.workflow = undefined
