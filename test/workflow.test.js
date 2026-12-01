@@ -205,6 +205,59 @@ test('complete requests run automatically through verification and rework', asyn
   assert.equal(app.card().actions.some(({ label }) => label === '确认验收'), false)
 })
 
+test('workflow cards assign semantic tones to every action', async t => {
+  const app = await fixture(t)
+  app.send('开发需求｜订单\n增加订单状态')
+  const [task] = app.store().inStage('design_queued')
+  const cancelOnly = { 取消: 'danger' }
+  const deliveryTones = { 查看改动: 'default', 要求返工: 'warning', 调整范围并重新设计: 'warning' }
+  const cases = [
+    ['confirm', { 补充信息: 'warning', 取消: 'danger' }],
+    ...['design_queued', 'designing', 'queued', 'developing', 'verify_queued', 'verifying'].map(stage => [stage, cancelOnly]),
+    ['blocked', { 重试: 'primary', 返工后重新验证: 'warning', 提交补充: 'warning', 取消: 'danger' }],
+    ['manual_review', { 批准: 'primary', 拒绝: 'danger', 取消: 'danger' }],
+    ['review', deliveryTones],
+    ['pushed', deliveryTones],
+    ['delivered', { ...deliveryTones, 完结: 'primary' }],
+  ]
+  for (const [stage, expected] of cases) {
+    task.stage = stage
+    task.failedStage = stage === 'blocked' ? 'verifying' : undefined
+    task.manualReview = stage === 'manual_review' ? { kind: 'change' } : undefined
+    app.store().save(task)
+    await app.publish()
+    assert.deepEqual(Object.fromEntries(app.card().actions.map(({ label, tone }) => [label, tone])), expected, stage)
+  }
+})
+
+test('delivered cards complete into an immutable terminal card', async t => {
+  const app = await fixture(t)
+  app.passChecks()
+  app.send('开发需求｜订单\n增加订单状态')
+  await app.work()
+  await app.work()
+  await app.publish()
+  const [delivered] = app.store().inStage('delivered')
+  const tokens = Object.fromEntries(app.card().actions.map(action => [action.label, action.token]))
+  assert.equal(app.action('完结', { eventId: 'complete-once', token: tokens.完结 }), '已完结，卡片已锁定。')
+  const [accepted] = app.store().inStage('accepted')
+  assert.equal(accepted.revision, delivered.revision + 1)
+  assert.equal(app.action('完结', { eventId: 'complete-once', token: tokens.完结 }), '已完结，卡片已锁定。')
+  assert.equal(app.store().get(accepted.id).revision, accepted.revision)
+  await app.publish()
+  assert.equal(app.card().title, '已完结')
+  assert.deepEqual(app.card().actions, [])
+  for (const label of ['要求返工', '调整范围并重新设计', '查看改动']) {
+    assert.match(app.action('', { token: tokens[label] }), /此卡片已更新/)
+  }
+  assert.equal(app.store().get(accepted.id).revision, accepted.revision)
+  assert.equal(app.store().inChat(chatId).length, 0)
+  app.restart()
+  await app.publish()
+  assert.equal(app.card().title, '已完结')
+  assert.deepEqual(app.card().actions, [])
+})
+
 test('a failed master update resumes from its persisted candidate without pushing the task branch again', async t => {
   const app = await fixture(t)
   app.passChecks()

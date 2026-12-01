@@ -155,16 +155,22 @@ function resumeCheckpoint(task, validation, commit, baseline, candidate) {
 const titles = {
   confirm: '待补充需求', design_queued: '等待设计', designing: '设计中', approval: '历史待审批', held: '历史暂缓任务',
   queued: '开发已入队', developing: '开发中', verify_queued: '等待验证', verifying: '验证中', blocked: '任务阻塞',
-  manual_review: '待所有者审批', review: '已推送', pushed: '已推送', accepted: '已验收', delivered: '已交付', cancelled: '已取消',
+  manual_review: '待所有者审批', review: '已推送', pushed: '已推送', accepted: '已完结', delivered: '已交付', cancelled: '已取消',
 }
-const deliveryActions = [['details', '查看改动'], ['rework', '要求返工', true], ['revise', '调整范围并重新设计', true]]
+const deliveryActions = [
+  ['details', '查看改动', false, 'default'], ['rework', '要求返工', true, 'warning'],
+  ['revise', '调整范围并重新设计', true, 'warning'],
+]
+const cancelAction = ['cancel', '取消', false, 'danger']
 const actions = {
-  confirm: [['supplement', '补充信息', true], ['cancel', '取消']],
-  design_queued: [['cancel', '取消']], designing: [['cancel', '取消']],
-  queued: [['cancel', '取消']], developing: [['cancel', '取消']], verify_queued: [['cancel', '取消']], verifying: [['cancel', '取消']],
-  blocked: [['retry', '重试'], ['fix_checks', '返工后重新验证', true], ['supplement', '提交补充', true], ['cancel', '取消']],
-  manual_review: [['approve_manual', '批准'], ['decline_manual', '拒绝'], ['cancel', '取消']],
-  review: deliveryActions, pushed: deliveryActions, delivered: deliveryActions,
+  confirm: [['supplement', '补充信息', true, 'warning'], cancelAction],
+  design_queued: [cancelAction], designing: [cancelAction],
+  queued: [cancelAction], developing: [cancelAction], verify_queued: [cancelAction], verifying: [cancelAction],
+  blocked: [['retry', '重试', false, 'primary'], ['fix_checks', '返工后重新验证', true, 'warning'],
+    ['supplement', '提交补充', true, 'warning'], cancelAction],
+  manual_review: [['approve_manual', '批准', false, 'primary'], ['decline_manual', '拒绝', false, 'danger'], cancelAction],
+  review: deliveryActions, pushed: deliveryActions,
+  delivered: [...deliveryActions, ['complete', '完结', false, 'primary']],
 }
 const inFlight = ['designing', 'developing', 'verifying']
 const textLimit = 12000
@@ -302,7 +308,7 @@ function render(task, project) {
   }
   return {
     title: titles[stage], text: lines.map(line => line.slice(0, 1400)).join('\n\n').slice(0, 7800),
-    actions: availableActions(task).map(([name, label, form]) => ({ label, token: `${task.id}:${task.revision}:${name}`, form })),
+    actions: availableActions(task).map(([name, label, form, tone]) => ({ label, token: `${task.id}:${task.revision}:${name}`, form, tone })),
   }
 }
 
@@ -464,6 +470,9 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
         task.showDetails = true
         update(task, task.stage)
         return `分支 ${task.result.branch}。详情已更新至卡片。`
+      case 'complete':
+        update(task, 'accepted')
+        return '已完结，卡片已锁定。'
       case 'cancel':
         if (task.attempt?.status === 'running') {
           task.attempt.status = 'cancelled'

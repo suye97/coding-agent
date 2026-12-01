@@ -204,6 +204,8 @@ function isOpenId(value) {
   return typeof value === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(value);
 }
 
+const buttonTypes = { default: 'default', primary: 'primary', danger: 'danger', warning: 'warning' };
+
 /** 将业务卡片转换为飞书 JSON 2.0 交互卡片。 */
 export function encodeCard(card) {
   if (!card || typeof card !== 'object' || typeof card.title !== 'string' ||
@@ -216,7 +218,8 @@ export function encodeCard(card) {
 
   card.actions.forEach((action, index) => {
     if (!action || typeof action.label !== 'string' || !action.label ||
-        typeof action.token !== 'string' || !action.token) {
+        typeof action.token !== 'string' || !action.token ||
+        !Object.hasOwn(buttonTypes, action.tone ?? 'default')) {
       throw new TypeError(`Invalid Feishu card action at index ${index}`);
     }
 
@@ -224,7 +227,7 @@ export function encodeCard(card) {
       tag: 'button',
       element_id: `action_${index + 1}`,
       text: { tag: 'plain_text', content: action.label },
-      type: 'default',
+      type: buttonTypes[action.tone ?? 'default'],
       behaviors: [{ type: 'callback', value: { token: action.token } }],
     };
 

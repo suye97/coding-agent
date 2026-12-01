@@ -128,6 +128,24 @@ test('dispatch exposes safe UI verification progress without tool records', t =>
     baselineReproduced: false, startedAt: 100, stepStartedAt: 150, lastRecordedAt: null, finishedAt: 1500, stepElapsedMs: 1350 })
 })
 
+test('Feishu cards encode semantic tones for regular and form buttons', () => {
+  const card = encodeCard({ title: '任务操作', text: '正文', actions: [
+    { label: '完结', token: 'complete', tone: 'primary' },
+    { label: '取消', token: 'cancel', tone: 'danger' },
+    { label: '查看改动', token: 'details', tone: 'default' },
+    { label: '补充信息', token: 'supplement', tone: 'warning', form: true },
+  ] })
+  const buttons = card.body.elements.filter(element => element.tag === 'button')
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'danger', 'default'])
+  const submit = card.body.elements.find(element => element.tag === 'form').elements.at(-1)
+  assert.equal(submit.type, 'warning')
+  assert.equal(submit.form_action_type, 'submit')
+  assert.deepEqual(submit.behaviors, [{ type: 'callback', value: { token: 'supplement' } }])
+  assert.throws(() => encodeCard({ title: '任务操作', text: '正文', actions: [
+    { label: '自定义颜色', token: 'custom', tone: '#1e90ff' },
+  ] }), /Invalid Feishu card action/)
+})
+
 test('Feishu card delivery uses the JSON 2.0 submit field and persists safe response diagnostics', async t => {
   const card = encodeCard({ title: '需求确认', text: '正文', actions: [{ label: '补充信息', token: 'token', form: true }] })
   const submit = card.body.elements.find(element => element.tag === 'form').elements.at(-1)
