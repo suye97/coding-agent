@@ -234,7 +234,7 @@ export function createRepository(worktreeRoot) {
     }
     result.changeReview = await reviewChanges({ task, worktree, base, commit, signal,
       ...(candidate && { branchReviewBase: null }) })
-    if (result.changeReview.approvalRequired) return result
+    // 删除和高风险路径保留为可见提示，不再跳过固定检查或等待人工审批。
     const snapshot = { worktree, commit, branch, signal }
     let unchanged = await matchesWorktree(snapshot)
     for (const check of project.checks) {
@@ -279,7 +279,7 @@ export function createRepository(worktreeRoot) {
     const snapshot = { worktree, commit, branch, signal }
     if (!await matchesWorktree(snapshot)) throw new Error('验证后提交或工作树已变化，请重新验证。')
     const changeReview = await reviewChanges({ task, worktree, base, commit, signal })
-    if (changeReview.approvalRequired) throw new Error('改动尚未通过人工审查，禁止推送。')
+    if (changeReview.commit !== commit) throw new Error('推送前改动审查与当前提交不匹配。')
     const refs = await remoteRefs(worktree, remote, signal)
     const ref = `refs/heads/${branch}`
     if (ref === masterRef) throw new Error('任务分支不能是 master。')
@@ -316,7 +316,7 @@ export function createRepository(worktreeRoot) {
       await git(worktree, signal, 'worktree', 'add', '--detach', '--', checkout, candidate.commit)
       const snapshot = { ...candidate, worktree: checkout }
       const result = await verifyCandidate(snapshot)
-      if (!result) return false // 例如候选提交进入人工变更审批。
+      if (!result) return false // 验证 Agent 返回替代方案时会切回开发队列。
       if (result.commit !== candidate.commit || result.changeReview?.commit !== candidate.commit ||
           !result.checks?.length || !result.checks.every(check => check.passed) ||
           !await matchesWorktree({ ...snapshot, signal })) {

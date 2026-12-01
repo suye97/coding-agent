@@ -7,33 +7,27 @@ import { MAX_TASK_ATTACHMENTS, MAX_TASK_ATTACHMENT_BYTES } from './attachments.j
 const evidencePrefix = 'FEISHU_OPERATION_EVIDENCE '
 const observation = value => typeof value === 'string' && value.trim() && value.length <= 500
 const actionable = /界面|页面|屏幕|按钮|弹窗|点击|表单|输入框|交互|复现|运行时|打开|选中|拖拽|下拉|仪表盘|前端|滑动|勾选|切换|筛选|用户(?:可|能|操作)|\b(?:ui|ux|browser|dialog|screen|button|form|click|submit|navigate|repro(?:duce|duction)?|runtime|dashboard|webpage|website|dropdown|log in)\b/iu
-const automaticDelivery = /取消验收|自动交付|(?:push|推送)[\s\S]{0,80}(?:远程|远端|remote)|(?:合并|merge)[\s\S]{0,40}(?:master|main)/iu
 const reworkStages = ['review', 'pushed', 'delivered']
 const imageStages = ['confirm', 'design_queued', 'designing', 'blocked', ...reworkStages]
-const acceptsImage = task => imageStages.includes(task.stage) ||
-  (task.stage === 'manual_review' && task.manualReview?.kind === 'alternative')
-
-// 只让明确的用户界面、交互和运行行为要求进入操作验证；修复不等于需要 GUI。
-function requiresOperation(task) {
-  return [task.requirement.body, ...(task.comments ?? []), task.rework, task.validationRework].some(text => actionable.test(text ?? ''))
-}
+const acceptsImage = task => imageStages.includes(task.stage)
 
 function validationFor(task) {
   const approval = task.alternativeApproval
   const validApproval = approval && approval.requirementVersion === task.requirementVersion && approval.planVersion === task.planVersion
-  let validation = normalizeValidation(validApproval ? approval.proposal.validation : task.plan?.validation)
-  const deliveryOnly = !requiresOperation(task) && [task.requirement.body, ...(task.comments ?? []), task.rework, task.validationRework]
-    .some(text => automaticDelivery.test(text ?? ''))
-  if (!validApproval && validation?.kind === 'operation' && deliveryOnly) {
-    // 模型可能把自动化集成测试仍声明为 operation。仅对明确的交付状态机需求
-    // 持久化修正分类；独立 UI 要求和已审批替代方案仍必须保留实测证据。
-    validation = { kind: 'checks', reason: '运行替身飞书渠道、临时数据库和本地裸仓库的交付集成测试，核对任务分支推送、master 合并和交付状态。' }
-    task.plan.validation = validation
-  }
-  if (!validation || (validation.kind === 'checks' && !validApproval && requiresOperation(task))) {
-    throw new Error('缺少适用于原需求的操作验证方案。请补充可执行步骤和预期结果后重新设计。')
-  }
+  const validation = normalizeValidation(validApproval ? approval.proposal.validation : task.plan?.validation)
+  if (!validation) throw new Error('缺少完整、可执行的验证方案。')
   return validation
+}
+
+// 替代方案由 Agent 提出后自动采用，不再创建人工审批状态。
+function adoptAlternative(task, proposal) {
+  task.alternativeApproval = {
+    proposal,
+    requirementVersion: task.requirementVersion,
+    planVersion: task.planVersion,
+    automatic: true,
+  }
+  task.manualReview = null
 }
 
 function observedOperation(validation, reports, task) {
@@ -155,7 +149,7 @@ function resumeCheckpoint(task, validation, commit, baseline, candidate) {
 const titles = {
   confirm: '待补充需求', design_queued: '等待设计', designing: '设计中', approval: '历史待审批', held: '历史暂缓任务',
   queued: '开发已入队', developing: '开发中', verify_queued: '等待验证', verifying: '验证中', blocked: '任务阻塞',
-  manual_review: '待所有者审批', review: '已推送', pushed: '已推送', accepted: '已完结', delivered: '已交付', cancelled: '已取消',
+  manual_review: '历史待审批', review: '已推送', pushed: '已推送', accepted: '已完结', delivered: '已交付', cancelled: '已取消',
 }
 const deliveryActions = [
   ['details', '查看改动', false, 'default'], ['rework', '要求返工', true, 'warning'],
@@ -168,7 +162,6 @@ const actions = {
   queued: [cancelAction], developing: [cancelAction], verify_queued: [cancelAction], verifying: [cancelAction],
   blocked: [['retry', '重试', false, 'primary'], ['fix_checks', '返工后重新验证', true, 'warning'],
     ['supplement', '提交补充', true, 'warning'], cancelAction],
-  manual_review: [['approve_manual', '批准', false, 'primary'], ['decline_manual', '拒绝', false, 'danger'], cancelAction],
   review: deliveryActions, pushed: deliveryActions,
   delivered: [...deliveryActions, ['complete', '完结', false, 'primary']],
 }
@@ -251,6 +244,10 @@ function render(task, project) {
   if (plan && ['queued', 'developing', 'verify_queued', 'verifying'].includes(stage)) {
     lines.push(`需求 v${task.requirementVersion} / 方案 v${task.planVersion}`, `方案\n${plan.summary}`,
       `影响范围\n${plan.scope}`, `风险与待澄清事项\n${plan.risks}`, `验证计划\n${plan.verification}`)
+    const adopted = task.alternativeApproval
+    if (adopted?.requirementVersion === task.requirementVersion && adopted.planVersion === task.planVersion) {
+      lines.push(`已自动采用替代方案\n${adopted.proposal.summary}`, `与原需求的差异\n${adopted.proposal.impact}`)
+    }
   }
   const checkpoint = task.operationCheckpoint
   if (checkpoint && (stage === 'verifying' || (stage === 'blocked' && task.failedStage === 'verifying'))) {
@@ -278,16 +275,8 @@ function render(task, project) {
     lines.push(`已推送 ${result.remote}/${result.branch} · 正在处理 ${result.remote}/master`)
   }
   if (acceptsImage(task)) lines.push(`可回复此卡片发送原型图或截图。已附 ${task.attachments?.length ?? 0}/8 张。`)
-  if (stage === 'manual_review' && task.manualReview?.kind === 'alternative') {
-    const { proposal } = task.manualReview
-    lines.push(`原需求\n${task.requirement.body}`, `替代方案\n${proposal.summary}`, `与原需求的差异\n${proposal.impact}`)
-    const { validation } = proposal
-    lines.push(validation.kind === 'operation'
-      ? `替代操作\n${validation.operation}\n${validation.steps.join('\n')}\n预期 ${validation.expected}`
-      : `验证范围\n${validation.reason}`)
-  }
   if (error && stage === 'blocked') lines.push(`失败阶段 ${titles[task.failedStage]}`, error)
-  if (result && [...reworkStages, 'manual_review', 'blocked', 'accepted'].includes(stage)) {
+  if (result && [...reworkStages, 'blocked', 'accepted'].includes(stage)) {
     lines.push(`分支 ${result.branch}`, `提交 ${result.commit || '待提交'}`)
     if (result.remote) lines.push(`已推送 ${result.remote}/${result.branch}`)
     if (result.merged) lines.push(`已合入 ${result.remote}/${result.merged.branch} · ${result.merged.commit}`)
@@ -338,6 +327,7 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
     task.requirement = { body: [task.requirement?.body, patch.body].filter(Boolean).join('\n').slice(-textLimit) }
     task.requirementVersion++
     task.plan = null
+    task.pendingValidationReview = null
     task.approval = null
     task.alternativeApproval = null
     task.manualReview = null
@@ -399,9 +389,10 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
         return '任务图片已达到 8 张或 24 MiB 的上限。'
       }
       task.attachments = [...attachments, attachment]
-      if (['designing', 'blocked', 'manual_review'].includes(task.stage)) {
+      if (['designing', 'blocked'].includes(task.stage)) {
         const refreshDesign = readyForDesign(task)
         task.plan = null
+        task.pendingValidationReview = null
         task.approval = null
         task.alternativeApproval = null
         task.manualReview = null
@@ -429,34 +420,13 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
       case 'revise':
         task.comments = [...(task.comments ?? []), text].slice(-5)
         task.plan = null
+        task.pendingValidationReview = null
         task.approval = null
         task.alternativeApproval = null
         task.changeReviewApproval = null
         task.rework = null
         task.validationRework = null
         update(task, 'design_queued')
-        break
-      case 'approve_manual': {
-        const review = task.manualReview
-        if (review?.kind === 'alternative') {
-          task.alternativeApproval = { proposal: review.proposal, requirementVersion: task.requirementVersion, planVersion: task.planVersion }
-          task.manualReview = null
-          update(task, 'queued')
-        } else if (review?.kind === 'change' && review.commit === (task.mergeResult ?? task.result)?.changeReview?.commit &&
-            review.commit === (task.mergeResult ?? task.result)?.commit) {
-          task.changeReviewApproval = { commit: review.commit }
-          task.manualReview = null
-          update(task, 'verify_queued')
-        } else {
-          return '审批内容已失效，请重新生成。'
-        }
-        break
-      }
-      case 'decline_manual':
-        task.failedStage = task.manualReview.sourceStage
-        task.error = '所有者拒绝了待审批事项。'
-        task.manualReview = null
-        update(task, 'blocked')
         break
       case 'retry':
         update(task, { designing: 'design_queued', developing: 'queued', verifying: 'verify_queued' }[task.failedStage])
@@ -509,6 +479,26 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
           update(task, 'design_queued')
         } else {
           update(task, 'queued')
+        }
+      }
+      for (const task of store.inStage('manual_review')) {
+        const review = task.manualReview
+        task.manualReview = null
+        if (review?.kind === 'alternative') {
+          const proposal = normalizeAlternative(review.proposal)
+          if (proposal) {
+            adoptAlternative(task, proposal)
+            update(task, 'queued')
+          } else {
+            // 不完整的旧审批内容不能自动执行，回到设计重新生成完整方案。
+            task.plan = null
+            task.pendingValidationReview = null
+            update(task, 'design_queued')
+          }
+        } else {
+          // 旧源码审查只保留提交身份，后续仍重新执行全部检查和实测。
+          if (review?.kind === 'change' && review.commit) task.changeReviewApproval = { commit: review.commit }
+          update(task, task.work ? 'verify_queued' : task.plan ? 'queued' : 'design_queued')
         }
       }
       for (const task of store.inStage(...inFlight)) {
@@ -647,11 +637,6 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
         ...(candidate ? { candidate } : task.verification), operationValidation })
       if (candidate) task.mergeResult = result
       else task.result = result
-      if (result.changeReview?.approvalRequired) {
-        task.manualReview = { kind: 'change', commit: result.changeReview.commit, sourceStage: task.stage }
-        persist('manual_review')
-        return
-      }
       if (!result.checks?.length || !result.checks.every(check => check.passed)) throw new Error('验证未通过，请查看检查结果。')
       if (operationValidation) {
         if (operationReports?.length) {
@@ -731,8 +716,9 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
             if (checkpointError) throw checkpointError
             if (evidence.alternative) {
               delete task.operationCheckpoint
-              task.manualReview = { kind: 'alternative', proposal: evidence.alternative, sourceStage: task.stage }
-              persist('manual_review')
+              delete task.operationEvidence
+              adoptAlternative(task, evidence.alternative)
+              persist('queued')
               return
             }
             try {
@@ -784,17 +770,28 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
       const project = projects.get(task.project)
       if (!project) throw new Error('当前配置中缺少任务项目。')
       if (task.stage === 'designing') {
-        task.plan = await runner.design({ task, project, signal, recordRun, recordSession, recordResult, recordOutput, recordActivity })
-        task.planVersion++
+        const pendingReview = task.pendingValidationReview
+        const resumeReview = task.plan && pendingReview?.requirementVersion === task.requirementVersion && pendingReview.planVersion === task.planVersion
+        if (!resumeReview) {
+          task.plan = await runner.design({ task, project, signal, recordRun, recordSession, recordResult, recordOutput, recordActivity })
+          task.planVersion++
+          task.pendingValidationReview = { requirementVersion: task.requirementVersion, planVersion: task.planVersion }
+          // 先保存完整设计，再调用独立分类 Agent；分类重试不得重复设计。
+          persist(task.stage)
+        }
         if (task.plan?.alternative != null) {
           const proposal = normalizeAlternative(task.plan.alternative)
           if (!proposal) throw new Error('替代方案缺少范围差异或验证计划。')
-          task.manualReview = { kind: 'alternative', proposal, sourceStage: task.stage }
-          persist('manual_review')
-        } else {
-          validationFor(task)
+          delete task.pendingValidationReview
+          adoptAlternative(task, proposal)
           persist('queued')
+          return
         }
+        task.plan.validation = await runner.reviewValidation({ task, project, signal, recordRun, recordSession, recordResult, recordOutput, recordActivity,
+          validation: task.plan.validation })
+        validationFor(task)
+        delete task.pendingValidationReview
+        persist('queued')
         return
       }
       if (!task.plan?.validation && !task.alternativeApproval) {
@@ -828,8 +825,13 @@ export function createWorkflow({ store, projects, userId, runner, repository, on
         if (development.status === 'alternative') {
           const proposal = normalizeAlternative(development.alternative)
           if (!proposal) throw new Error('替代方案缺少范围差异或验证计划。')
-          task.manualReview = { kind: 'alternative', proposal, sourceStage: task.stage }
-          persist('manual_review')
+          const current = task.alternativeApproval
+          if (current?.requirementVersion === task.requirementVersion && current.planVersion === task.planVersion &&
+              JSON.stringify(current.proposal) === JSON.stringify(proposal)) {
+            throw new Error('开发重复返回已自动采用的替代方案，未产生新的实现。请补充要求后重试。')
+          }
+          adoptAlternative(task, proposal)
+          persist('queued')
           return
         }
         delete task.delivery

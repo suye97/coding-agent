@@ -2,7 +2,7 @@ export interface AgentModel { name: string; baseUrl: string; apiKey: string }
 export interface AgentInput {
   prompt: string
   cwd: string
-  stage: 'design' | 'develop' | 'verify'
+  stage: 'design' | 'classify' | 'develop' | 'verify'
   electronDist?: string
   resumeSessionId?: string
   model: AgentModel
@@ -24,6 +24,6 @@ export function createAgent(options: {
   /** @deprecated Active steps use the idle and total verification budgets. */
   verificationStepTimeoutMs?: number
   verificationStartupTimeoutMs?: number
-}): { design(input: any): Promise<any>; develop(input: any): Promise<any>; verifyOperation(input: any): Promise<any> }
+}): { design(input: any): Promise<any>; reviewValidation(input: any): Promise<any>; develop(input: any): Promise<any>; verifyOperation(input: any): Promise<any> }
 export function normalizeValidation(value: any): any
 export function normalizeAlternative(value: any): any

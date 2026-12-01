@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 interface RunInput {
   prompt: string
   cwd: string
-  stage: 'design' | 'develop' | 'verify'
+  stage: 'design' | 'classify' | 'develop' | 'verify'
   electronDist?: string
   resumeSessionId?: string
   model: { name: string; baseUrl: string; apiKey: string }

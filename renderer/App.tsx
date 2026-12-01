@@ -7,7 +7,7 @@ import { summarizeActivities } from '../src/agent-activity.js'
 const stages: Record<string, string> = {
   confirm: '待补充', design_queued: '等待设计', designing: '设计中', queued: '等待开发',
   developing: '开发中', verify_queued: '等待验证', verifying: '验证中', blocked: '已阻塞',
-  manual_review: '待审批', review: '已推送', pushed: '已推送', accepted: '已完结', delivered: '已交付', cancelled: '已取消',
+  manual_review: '历史待审批', review: '已推送', pushed: '已推送', accepted: '已完结', delivered: '已交付', cancelled: '已取消',
 }
 const running = new Set(['design_queued', 'designing', 'queued', 'developing', 'verify_queued', 'verifying'])
 const tabs = ['过程', '方案', '验证', '交付'] as const

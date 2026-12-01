@@ -13,7 +13,7 @@ interface StartMessage {
   input: {
     prompt: string
     cwd: string
-    stage: 'design' | 'develop' | 'verify'
+    stage: 'design' | 'classify' | 'develop' | 'verify'
     electronDist?: string
     resumeSessionId?: string
     model: string
@@ -57,15 +57,16 @@ async function run(message: StartMessage) {
   active.set(id, { abort, close: () => stream?.close() })
   try {
     const design = input.stage === 'design'
+    const classify = input.stage === 'classify'
     const options: Options = {
       abortController: abort,
       cwd: input.cwd,
       pathToClaudeCodeExecutable: packagedWindowsExecutable(),
       model: input.model,
       resume: input.resumeSessionId,
-      permissionMode: design ? 'plan' : 'bypassPermissions',
-      tools: design ? ['Read', 'Grep', 'Glob'] : { type: 'preset', preset: 'claude_code' },
-      disallowedTools: design ? ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent'] : ['WebFetch', 'WebSearch'],
+      permissionMode: design || classify ? 'plan' : 'bypassPermissions',
+      tools: design ? ['Read', 'Grep', 'Glob'] : classify ? ['Read'] : { type: 'preset', preset: 'claude_code' },
+      disallowedTools: design || classify ? ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent'] : ['WebFetch', 'WebSearch'],
       includePartialMessages: true,
       settingSources: ['project'],
       env: {

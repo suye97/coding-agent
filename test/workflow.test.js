@@ -47,6 +47,11 @@ async function fixture(t, operators = userId) {
       attempts.push(['design', task.comments])
       return plan
     },
+    async reviewValidation({ validation: candidate, recordRun, recordResult }) {
+      recordRun('validation-child', 'read-only')
+      recordResult({ stopReason: 'completed' })
+      return candidate
+    },
     async develop({ task, recordRun, recordResult }) {
       recordRun('claude-child', 'workspace')
       recordResult({ stopReason: 'completed' })
@@ -68,7 +73,7 @@ async function fixture(t, operators = userId) {
       const result = { branch: 'feishu/example', commit: options.candidate?.commit ?? changeReview?.commit ?? commit,
         changes: 'orders.js', checks: [{ label: '单测', passed: shouldPass }] }
       if (changeReview) result.changeReview = { ...changeReview, approvalRequired: options.task.changeReviewApproval?.commit !== changeReview.commit }
-      if (shouldPass && !result.changeReview?.approvalRequired) result.operationReports = makeReports(options.operationValidation, options.candidate)
+      if (shouldPass) result.operationReports = makeReports(options.operationValidation, options.candidate)
       return result
     },
     async push({ result }) {
@@ -215,7 +220,7 @@ test('workflow cards assign semantic tones to every action', async t => {
     ['confirm', { 补充信息: 'warning', 取消: 'danger' }],
     ...['design_queued', 'designing', 'queued', 'developing', 'verify_queued', 'verifying'].map(stage => [stage, cancelOnly]),
     ['blocked', { 重试: 'primary', 返工后重新验证: 'warning', 提交补充: 'warning', 取消: 'danger' }],
-    ['manual_review', { 批准: 'primary', 拒绝: 'danger', 取消: 'danger' }],
+    ['manual_review', {}],
     ['review', deliveryTones],
     ['pushed', deliveryTones],
     ['delivered', { ...deliveryTones, 完结: 'primary' }],
@@ -441,28 +446,114 @@ test('passing compile output and agent assertions cannot satisfy UI operation va
   assert.deepEqual(app.pushes, ['abcdef'])
 })
 
-test('a UI request cannot be classified as static checks, while a structural change can', async t => {
+test('the validation reviewer can require UI operations while retaining checks for structural changes', async t => {
   const app = await fixture(t)
   app.runner.design = async () => ({ ...plan, validation: { kind: 'checks', reason: '仅重排内部模块' } })
+  app.runner.reviewValidation = async ({ task, validation: candidate }) => task.requirement.body.includes('点击按钮') ? validation : candidate
   app.passChecks()
   app.send('开发需求｜订单\n点击按钮时显示状态')
   await app.work()
-  assert.equal(app.store().inStage('blocked').length, 1)
-  assert.deepEqual(app.pushes, [])
+  assert.equal(app.store().inStage('queued')[0].plan.validation.kind, 'operation')
+  await app.work()
+  assert.equal(app.verifications[0].operationValidation.kind, 'operation')
+  assert.deepEqual(app.pushes, ['abcdef'])
   app.project.checks = []
   app.send('开发需求｜订单\n重排内部模块')
   await app.work()
   await app.work()
   assert.equal(app.verifications.at(-1).operationValidation, undefined)
+  assert.deepEqual(app.pushes, ['abcdef', 'abcdef'])
+})
+
+test('Feishu card button and color changes accept isolated integration checks', async t => {
+  const app = await fixture(t)
+  app.runner.design = async () => ({ ...plan, validation: { kind: 'checks', reason: '使用替身渠道和临时数据库验证卡片按钮、颜色、状态迁移和旧事件失效' } })
+  app.runner.verifyOperation = async () => assert.fail('通知卡片结构检查不应启动真实界面验证')
+  app.passChecks()
+  app.send('开发需求｜订单\n1、已交付的时候返回给飞书的卡片多加一个完结按钮，完结后卡片结束不可操作；\n2、其他流程节点出现飞书卡片时，按钮需要做颜色区分。')
+  await app.work()
+  await app.work()
+  const [delivered] = app.store().inStage('delivered')
+  assert.equal(delivered.plan.validation.kind, 'checks')
+  assert.equal(app.verifications.at(-1).operationValidation, undefined)
   assert.deepEqual(app.pushes, ['abcdef'])
 })
 
-test('delivery automation upgrades a model operation plan to isolated integration checks', async t => {
+test('a Feishu card change with independent application UI behavior still requires operation evidence', async t => {
+  const app = await fixture(t)
+  app.passChecks()
+  app.send('开发需求｜订单\n飞书卡片新增按钮，点击后打开订单页面')
+  await app.work()
+  await app.work()
+  const [delivered] = app.store().inStage('delivered')
+  assert.equal(delivered.plan.validation.kind, 'operation')
+  assert.equal(app.verifications.at(-1).operationValidation.kind, 'operation')
+})
+
+test('a validation review retry reuses the persisted design after an application restart', async t => {
+  const app = await fixture(t)
+  let designs = 0
+  let reviews = 0
+  const design = app.runner.design
+  app.runner.design = async input => { designs++; return design(input) }
+  app.runner.reviewValidation = async ({ validation: candidate, recordRun, recordResult }) => {
+    reviews++
+    recordRun('validation-child', 'read-only')
+    if (reviews === 1) throw new Error('分类调用暂时失败')
+    recordResult({ stopReason: 'completed' })
+    return candidate
+  }
+  app.passChecks()
+  app.send('开发需求｜订单\n点击保存按钮后显示已更新')
+  await app.work()
+  await app.publish()
+  const [blocked] = app.store().inStage('blocked')
+  assert.match(blocked.error, /分类调用暂时失败/)
+  assert.equal(blocked.planVersion, 1)
+  assert.deepEqual(blocked.pendingValidationReview, { requirementVersion: 1, planVersion: 1 })
+  app.restart()
+  assert.equal(app.action('重试'), '已记录。')
+  await app.work()
+  await app.work()
+  assert.equal(designs, 1)
+  assert.equal(reviews, 2)
+  const [delivered] = app.store().inStage('delivered')
+  assert.equal(delivered.planVersion, 1)
+  assert.equal(delivered.pendingValidationReview, undefined)
+  assert.deepEqual(app.pushes, ['abcdef'])
+})
+
+test('new supplementary input after a review failure invalidates the saved design', async t => {
+  const app = await fixture(t)
+  let designs = 0
+  let reviews = 0
+  const design = app.runner.design
+  app.runner.design = async input => { designs++; return design(input) }
+  app.runner.reviewValidation = async ({ validation: candidate }) => {
+    reviews++
+    if (reviews === 1) throw new Error('分类调用暂时失败')
+    return candidate
+  }
+  app.send('开发需求｜订单\n点击保存按钮后显示已更新')
+  await app.work()
+  await app.publish()
+  app.send('补充：同时显示最后修改人', { replyTo: 'om_card' })
+  await app.work()
+  const [queued] = app.store().inStage('queued')
+  assert.equal(designs, 2)
+  assert.equal(reviews, 2)
+  assert.equal(queued.requirementVersion, 2)
+  assert.equal(queued.planVersion, 2)
+  assert.equal(queued.pendingValidationReview, undefined)
+})
+
+test('the validation reviewer classifies delivery automation as isolated integration checks', async t => {
   const app = await fixture(t)
   app.runner.design = async () => ({ ...plan, validation: {
     kind: 'operation', operation: '通过替身渠道验证自动交付',
     steps: ['用临时数据库和裸仓库提交测试需求', '驱动真实状态机并核对交付页'], expected: '任务分支已推送且 master 已合并',
   } })
+  app.runner.reviewValidation = async () => ({ kind: 'checks', reason: '运行替身渠道、临时数据库和本地裸仓库的交付集成测试' })
   app.runner.verifyOperation = async () => assert.fail('自动交付集成测试不应启动操作验证 Agent')
   app.passChecks()
   app.send('开发需求｜订单\n取消验收环节，验证成功直接 push 到远程分支且合并到 master')
@@ -791,7 +882,7 @@ test('a fix requires an actual baseline reproduction and a post-change observati
 })
 
 for (const source of ['design', 'development']) {
-  test(`${source} alternatives await owner approval and verify the approved operation`, async t => {
+  test(`${source} alternatives are adopted automatically and verified without approval`, async t => {
     const app = await fixture(t)
     app.passChecks()
     if (source === 'design') app.runner.design = async () => ({ ...plan, alternative })
@@ -799,41 +890,68 @@ for (const source of ['design', 'development']) {
     app.send('开发需求｜订单\n点击保存按钮后显示已更新')
     await app.work()
     if (source === 'development') await app.work()
+    const [task] = app.store().inStage('queued')
+    assert.equal(task.alternativeApproval.automatic, true)
+    assert.deepEqual(task.alternativeApproval.proposal, alternative)
+    assert.equal(task.manualReview, null)
+    assert.equal(app.store().inStage('manual_review').length, 0)
     await app.publish()
-    assert.equal(app.card().title, '待所有者审批')
+    assert.equal(app.card().title, '开发已入队')
+    assert.match(app.card().text, /已自动采用替代方案\n只增加只读状态/)
     assert.match(app.card().text, /与原需求的差异\n保留原更新操作，增加只读查看/)
-    const token = app.card().actions.find(item => item.label === '批准').token
+    assert.equal(app.card().actions.some(item => ['批准', '拒绝'].includes(item.label)), false)
+    app.setDevelopmentStatus('implemented')
     app.restart()
     await app.work()
-    assert.deepEqual(app.pushes, [])
-    assert.equal(app.verifications.length, 0)
-    assert.match(app.action('批准', { userId: 'ou_other' }), /无法操作/)
-    assert.match(app.action('批准', { chatId: 'oc_other' }), /无法识别/)
-    assert.match(app.action('批准', { messageId: 'om_other' }), /无法识别/)
-    assert.equal(app.action('批准'), '已记录。')
-    assert.match(app.action('批准', { token }), /已更新/)
-    app.setDevelopmentStatus('implemented')
-    await app.work()
+    await app.publish()
+    assert.equal(app.card().title, '已交付')
     assert.equal(app.verifications.at(-1).operationValidation.operation, alternative.validation.operation)
     assert.deepEqual(app.pushes, ['abcdef'])
   })
 }
 
-test('declining an alternative keeps the original requirement and prevents delivery', async t => {
+test('repeating an adopted alternative blocks instead of looping through paid development calls', async t => {
   const app = await fixture(t)
-  app.runner.design = async () => ({ ...plan, alternative })
+  app.setDevelopmentStatus('alternative')
   app.send('开发需求｜订单\n点击保存按钮后显示已更新')
   await app.work()
-  await app.publish()
-  assert.equal(app.action('拒绝'), '已记录。')
+  await app.work()
+  assert.equal(app.store().inStage('queued').length, 1)
   await app.work()
   const [task] = app.store().inStage('blocked')
-  assert.match(task.requirement.body, /点击保存按钮/)
-  assert.equal(task.alternativeApproval, undefined)
+  assert.equal(task.failedStage, 'developing')
+  assert.match(task.error, /重复返回已自动采用的替代方案/)
   assert.deepEqual(app.pushes, [])
+  assert.equal(app.verifications.length, 0)
 })
 
-test('source-change approval applies only to the reviewed commit and precedes operation verification', async t => {
+test('verification alternatives automatically return to development with the new validation', async t => {
+  const app = await fixture(t)
+  app.passChecks()
+  app.setOperationReports(() => [])
+  app.runner.verifyOperation = async ({ recordRun, recordResult }) => {
+    recordRun('verify-child', 'workspace')
+    recordResult({ stopReason: 'completed' })
+    return { alternative }
+  }
+  app.send('开发需求｜订单\n点击保存按钮后显示已更新')
+  await app.work()
+  await app.work()
+  const [task] = app.store().inStage('queued')
+  assert.equal(task.alternativeApproval.automatic, true)
+  assert.equal(task.operationCheckpoint, undefined)
+  assert.equal(app.store().inStage('manual_review').length, 0)
+  await app.publish()
+  assert.match(app.card().text, /已自动采用替代方案/)
+  app.setOperationReports(scenario => [report(observedReport(scenario))])
+  await app.work()
+  await app.publish()
+  assert.equal(app.card().title, '已交付')
+  assert.equal(app.verifications.at(-1).operationValidation.operation, alternative.validation.operation)
+  assert.deepEqual(app.pushes, ['abcdef'])
+})
+
+test('source-change findings remain visible without pausing checks, operation evidence or delivery', async t => {
   const app = await fixture(t)
   app.passChecks()
   const changeReview = { commit: 'abcdef', deletions: ['orders/old.js'], warnings: [{ path: 'script.js', reason: '提示' }] }
@@ -842,19 +960,14 @@ test('source-change approval applies only to the reviewed commit and precedes op
   await app.work()
   await app.work()
   await app.publish()
+  assert.equal(app.card().title, '已交付')
   assert.match(app.card().text, /orders\/old.js/)
   assert.match(app.card().text, /script.js 提示/)
-  assert.equal(app.action('批准'), '已记录。')
-  app.setChangeReview({ ...changeReview, commit: 'changed' })
-  await app.work()
-  await app.publish()
-  assert.equal(app.card().title, '待所有者审批')
-  assert.deepEqual(app.pushes, [])
-  assert.equal(app.action('批准'), '已记录。')
-  app.setOperationReports(() => [])
-  await app.work()
-  assert.equal(app.store().inStage('blocked').length, 1)
-  assert.deepEqual(app.pushes, [])
+  assert.match(app.card().text, /验证\n通过 单测/)
+  assert.match(app.card().text, /实测操作 更新订单状态/)
+  assert.equal(app.store().inStage('manual_review').length, 0)
+  assert.equal(app.card().actions.some(item => ['批准', '拒绝'].includes(item.label)), false)
+  assert.deepEqual(app.pushes, ['abcdef'])
 })
 
 test('image replies resolve only eligible owner cards and observe the per-task cap', async t => {
@@ -1008,6 +1121,39 @@ test('legacy approval and confirmation tasks migrate to automatic queues', async
   })
   app.restart()
   assert.equal(app.store().inStage('queued').length, 1)
+})
+
+test('legacy alternative and source-change reviews resume automatically after restart', async t => {
+  const app = await fixture(t)
+  app.send('开发需求｜订单\n第一项需求')
+  app.send('开发需求｜订单\n第二项需求')
+  let alternativeId
+  let changeId
+  app.store().transaction(() => {
+    const [alternativeTask, changeTask] = app.store().inStage('design_queued')
+    alternativeId = alternativeTask.id
+    alternativeTask.stage = 'manual_review'
+    alternativeTask.plan = plan
+    alternativeTask.manualReview = { kind: 'alternative', proposal: alternative, sourceStage: 'designing' }
+    app.store().save(alternativeTask)
+    changeId = changeTask.id
+    changeTask.stage = 'manual_review'
+    changeTask.plan = plan
+    changeTask.work = { worktree: 'task-worktree', branch: 'feishu/example', base: 'base', prepared: true }
+    changeTask.result = { branch: 'feishu/example', commit: 'abcdef', changeReview: { commit: 'abcdef' } }
+    changeTask.manualReview = { kind: 'change', commit: 'abcdef', sourceStage: 'verifying' }
+    app.store().save(changeTask)
+  })
+  app.restart()
+  const alternativeTask = app.store().get(alternativeId)
+  const changeTask = app.store().get(changeId)
+  assert.equal(alternativeTask.stage, 'queued')
+  assert.equal(alternativeTask.alternativeApproval.automatic, true)
+  assert.deepEqual(alternativeTask.alternativeApproval.proposal, alternative)
+  assert.equal(alternativeTask.manualReview, null)
+  assert.equal(changeTask.stage, 'verify_queued')
+  assert.equal(changeTask.manualReview, null)
+  assert.equal(app.store().inStage('manual_review').length, 0)
 })
 
 test('an interrupted legacy verification cannot bypass the new evidence plan or loop', async t => {

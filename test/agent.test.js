@@ -54,6 +54,31 @@ test('independent agent streams text, persists its SDK session and resumes devel
   assert.match(calls[1].prompt, /公开进展/)
 })
 
+test('validation reviewer uses an independent session and returns the complete validation plan', async () => {
+  const reviewed = { kind: 'checks', reason: '用替身渠道验证卡片按钮、颜色和状态迁移' }
+  const { runner, calls } = fixture({ validation: reviewed })
+  const classifiedTask = { ...structuredClone(task), agentSessionId: 'design-session' }
+  const sessions = []
+  const result = await runner.reviewValidation(input({
+    task: classifiedTask, validation, recordSession: value => sessions.push(value),
+  }))
+  assert.deepEqual(result, reviewed)
+  assert.equal(calls[0].stage, 'classify')
+  assert.equal(calls[0].cwd, project.path)
+  assert.equal(calls[0].resumeSessionId, undefined)
+  assert.equal(classifiedTask.agentSessionId, 'design-session')
+  assert.deepEqual(sessions, [])
+  assert.match(calls[0].prompt, /独立的交付验证分类子 Agent/)
+  assert.match(calls[0].prompt, /通知卡片的按钮、颜色、文案、可操作状态/)
+  assert.match(calls[0].prompt, /独立应用页面或桌面交互/)
+  assert.match(calls[0].prompt, /候选方案只是建议/)
+})
+
+test('validation reviewer rejects an incomplete structured result', async () => {
+  const { runner } = fixture({ validation: { kind: 'checks' } })
+  await assert.rejects(runner.reviewValidation(input({ validation })), /完整、可执行的验证方案/)
+})
+
 test('agent forwards bounded activity categories without tool payloads', async () => {
   const activity = { id: 'tool-1', kind: 'edit', status: 'running' }
   const { runner } = fixture(plan, { activity })
@@ -122,7 +147,7 @@ test('agent rejects invalid structured plans and undeclared alternative results'
   await assert.rejects(invalidPlan.runner.design(input()), /缺少有效的操作验证计划/)
   const alternative = { summary: '只读列表', impact: '取消筛选', validation }
   const invalidDevelopment = fixture({ status: 'implemented', summary: '完成', alternative })
-  await assert.rejects(invalidDevelopment.runner.develop(input()), /必须单独提交审批/)
+  await assert.rejects(invalidDevelopment.runner.develop(input()), /只能与 alternative 状态一起返回/)
 })
 
 test('delivery automation plans use isolated integration checks instead of recursive Feishu delivery', async () => {

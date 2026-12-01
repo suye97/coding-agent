@@ -36,7 +36,7 @@ test('change review requires a standalone owner directive and preserves renamed 
   await assert.rejects(inspectChanges(excessive), /审查超出/)
 })
 
-test('repository gates checks and local bare-remote delivery on the current reviewed commit', async t => {
+test('repository runs checks and delivers the exact reviewed commit without approval gates', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'feishu-change-review-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const path = join(directory, 'repo')
@@ -72,30 +72,29 @@ test('repository gates checks and local bare-remote delivery on the current revi
   assert.equal(pending.changeReview.approvalRequired, true)
   assert.deepEqual(pending.changeReview.unapprovedDeletions, [retiredFile])
   assert.deepEqual(pending.changeReview.warnings.map(({ path }) => path), [packagedFile])
-  assert.deepEqual(pending.operationReports, [])
-  await assert.rejects(access(marker), { code: 'ENOENT' })
-  const fabricatedChecks = { ...pending, checks: [{ passed: true }] }
-  await assert.rejects(repository.push({ ...input, result: fabricatedChecks }), /改动尚未通过人工审查/)
+  assert.ok(pending.checks.every(({ passed }) => passed))
+  assert.deepEqual(JSON.parse(pending.operationReports[0]), [pending.commit, JSON.stringify(operationValidation)])
+  await access(marker)
+  const firstPush = await repository.push({ ...input, result: pending })
+  assert.equal(firstPush.commit, pending.commit)
+  task.work.pushedCommit = firstPush.commit
 
-  task.changeReviewApproval = { commit: pending.commit }
   await writeFile(join(worktree, 'notes.txt'), 'dirty\n')
   assert.equal((await repository.verify(input)).checks.at(-1).passed, false)
-  await assert.rejects(access(marker), { code: 'ENOENT' })
   await git(worktree, 'add', '.')
   await git(worktree, 'commit', '-m', 'Add notes')
   const newer = await repository.verify(input)
   assert.notEqual(newer.commit, pending.commit)
   assert.equal(newer.changeReview.approvalRequired, true)
-  await assert.rejects(access(marker), { code: 'ENOENT' })
+  assert.ok(newer.checks.every(({ passed }) => passed))
+  assert.deepEqual(JSON.parse(newer.operationReports[0]), [newer.commit, JSON.stringify(operationValidation)])
 
-  task.changeReviewApproval = { commit: newer.commit }
   const structural = await repository.verify({ ...input, operationValidation: undefined })
   assert.equal(structural.checks.length, 1)
   assert.equal(structural.checks[0].passed, true)
   assert.deepEqual(structural.operationReports, [])
-  await assert.rejects(access(marker), { code: 'ENOENT' })
   const reviewed = await repository.verify(input)
-  assert.equal(reviewed.changeReview.approvalRequired, false)
+  assert.equal(reviewed.changeReview.approvalRequired, true)
   assert.ok(reviewed.checks.every(({ passed }) => passed))
   assert.deepEqual(JSON.parse(reviewed.operationReports[0]), [reviewed.commit, JSON.stringify(operationValidation)])
   await access(marker)
