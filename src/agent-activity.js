@@ -7,7 +7,7 @@ export function toolActivityKind(name) {
     Read: 'read',
     Grep: 'search', Glob: 'search',
     Edit: 'edit', Write: 'edit', NotebookEdit: 'edit',
-    Bash: 'command',
+    Bash: 'command', PowerShell: 'command',
     TodoWrite: 'plan',
   }[name] ?? 'other'
 }
@@ -25,7 +25,7 @@ export function normalizeActivity(item) {
 }
 
 const inputFields = {
-  Bash: ['command'], Read: ['file_path', 'offset', 'limit'],
+  Bash: ['command'], PowerShell: ['command'], Read: ['file_path', 'offset', 'limit'],
   Edit: ['file_path', 'old_string', 'new_string'], Write: ['file_path', 'content'], NotebookEdit: ['notebook_path'],
   Grep: ['pattern', 'path', 'glob'], Glob: ['pattern', 'path'], TodoWrite: ['todos'],
   Agent: ['description', 'prompt'],

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { toolActivityKind, toolActivityParameters } from '../src/agent-activity.js'
 import { commandToolObservations, observationsFromFile, observationsFromText } from '../src/agent-evidence.js'
 
 const line = JSON.stringify({ commit: 'commit-a', step: 1, observed: '实际状态正确' })
@@ -19,6 +20,17 @@ test('command evidence uses complete structured stdout instead of a truncated mo
     id: 'tool-bash', line,
     sha256: createHash('sha256').update(output).digest('hex'),
   }])
+})
+
+test('Windows PowerShell results are captured as command evidence', async () => {
+  const id = 'tool-powershell'
+  const kind = toolActivityKind('PowerShell')
+  const assertions = await commandToolObservations({
+    id, kind, content: [{ type: 'text', text: output }],
+    result: { stdout: output, stderr: '', interrupted: false, isImage: false },
+  })
+  assert.deepEqual(assertions, [{ id, line, sha256: createHash('sha256').update(output).digest('hex') }])
+  assert.equal(toolActivityParameters('PowerShell', { command: 'node verify.mjs' }), '命令：node verify.mjs')
 })
 
 test('command evidence retains the legacy content fallback and strict line prefix', async () => {
